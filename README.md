@@ -31,6 +31,10 @@ The fix has three parts:
    plane bootstrap doesn't get black-holed over IPv6.
 3. **Continuously delete the VPN's IPv6 default route** so `tailscaled` stops
    trying (and failing on) IPv6 DERP relays and falls back to IPv4.
+4. *(If `tailscaled` is started unattended and still loops on IPv6:)*
+   **reject-route the control-plane IPv6 prefix** so the dialer fails over to
+   IPv4 deterministically instead of relying on winning the route-deletion race.
+   See [step 3b](#3b-if-step-13-isnt-enough-reject-route-the-control-plane-ipv6-prefix).
 
 ---
 
@@ -158,6 +162,73 @@ done
 Run it as a root LaunchDaemon (`KeepAlive`, `RunAtLoad`). Once `tailscaled` has
 established its IPv4 DERP/direct paths, they **persist** even if the VPN re-adds
 the IPv6 route, because existing IPv4 connections don't depend on it.
+
+### 3b. If step 1+3 isn't enough: reject-route the control-plane IPv6 prefix
+
+Steps 1 and 3 are sometimes **not sufficient on their own**, especially when
+`tailscaled` is started **unattended** (a LaunchAgent / at boot) rather than by an
+interactive `tailscale up`. Two things conspire:
+
+- **The `/etc/hosts` IPv4 pin does not suppress AAAA.** macOS still resolves the
+  hostname's IPv6 records from DNS and merges them with the hosts `A` record:
+
+  ```bash
+  dscacheutil -q host -a name controlplane.tailscale.com
+  # returns BOTH the pinned 192.x A records AND ~16 2606:b740:49::x AAAA records
+  ```
+
+  So `tailscaled` still has IPv6 candidates for the **control plane** and, preferring
+  IPv6, dials them first — straight into the black hole (`socket is not connected`).
+
+- **The step-3 race is lost at cold start.** Deleting `::/0` every few seconds only
+  helps if `tailscaled` happens to dial during a window where the route is absent.
+  An interactive `up` often wins this race once; an auto-started daemon retrying
+  against a VPN that reasserts its route on a timer can lose it *every* time and
+  stay stuck in `NoState`.
+
+The deterministic fix is a **reject route** for the control plane's IPv6 prefix.
+Unlike PF packet-blocking (see "The PF dead end"), a reject route changes the
+**route lookup result**: `connect()` to those IPv6 addresses fails *immediately and
+synchronously* with `EHOSTUNREACH`, so the dialer falls back to IPv4 at once instead
+of committing to IPv6 and only failing later on `write`.
+
+```bash
+# Resolve the current control-plane IPv6 prefix yourself (it changes over time):
+dig +short controlplane.tailscale.com AAAA      # e.g. all under 2606:b740:49::/48
+
+# Install a reject route for that /48 (routes it to loopback with the REJECT flag):
+sudo route -n add -inet6 2606:b740:49::/48 ::1 -reject
+
+# Verify — should report lo0 and a REJECT flag, NOT utunN:
+route -n get -inet6 2606:b740:49::1
+#   interface: lo0
+#       flags: <UP,GATEWAY,REJECT,DONE,STATIC,PRCLONING>
+```
+
+Bake it into the same suppressor loop so it survives `LinkChange` events and the
+VPN's reassertions (which can flush it):
+
+```bash
+#!/bin/bash
+CTRL6="2606:b740:49::/48"     # re-check after Tailscale infra changes
+while true; do
+  iface=$(/sbin/route -n get -inet6 default 2>/dev/null | awk '/interface:/{print $2}')
+  case "$iface" in
+    utun*) /sbin/route -n delete -inet6 default >/dev/null 2>&1 ;;
+  esac
+  # keep the control-plane IPv6 prefix reject-routed
+  if /sbin/route -n get -inet6 2606:b740:49::1 2>/dev/null | grep -qi "interface: utun"; then
+    /sbin/route -n add -inet6 "$CTRL6" ::1 -reject >/dev/null 2>&1
+  fi
+  sleep 2
+done
+```
+
+> Observed 2026-06 behind Cisco Secure Client: with only steps 1+3, an auto-started
+> userspace `tailscaled` looped forever on
+> `...->[2606:b740:49::103]:443: write: socket is not connected` and never reached
+> `Success`. Adding the `/48` reject route made it fall back to IPv4 on the first
+> attempt and connect immediately.
 
 ### Use it
 

@@ -27,6 +27,9 @@
    bootstrap 不再走 IPv6 进黑洞。
 3. **持续删掉 VPN 的 IPv6 默认路由**,让 `tailscaled` 停止尝试(并失败于)IPv6
    DERP 中继,转而回退 IPv4。
+4. *(若 `tailscaled` 是无人值守自启、仍卡在 IPv6:)* **给控制面 IPv6 网段加一条
+   reject 路由**,让拨号确定性地回落 IPv4,而不是靠赢"删路由"的竞态。
+   见[第 3b 步](#3b-第-13-步还不够时给控制面-ipv6-网段加-reject-路由)。
 
 ---
 
@@ -147,6 +150,66 @@ done
 用 root LaunchDaemon 运行它(`KeepAlive`、`RunAtLoad`)。一旦 `tailscaled` 建好了
 IPv4 的 DERP/直连路径,即使 VPN 重新加回 IPv6 路由,这些连接也会**持续存活**,因为
 已有的 IPv4 连接不依赖那条路由。
+
+### 3b. 第 1+3 步还不够时:给控制面 IPv6 网段加 reject 路由
+
+第 1、3 步有时**单独不够**,尤其当 `tailscaled` 是**无人值守自启**(LaunchAgent /
+开机启动),而不是交互式 `tailscale up` 拉起时。两件事一起作祟:
+
+- **`/etc/hosts` 的 IPv4 钉死压不住 AAAA。** macOS 仍会从 DNS 解析该主机名的 IPv6
+  记录,并和 hosts 里的 `A` 记录合并:
+
+  ```bash
+  dscacheutil -q host -a name controlplane.tailscale.com
+  # 同时返回钉死的 192.x A 记录 + ~16 条 2606:b740:49::x AAAA 记录
+  ```
+
+  于是 `tailscaled` 对**控制面**仍有 IPv6 候选,且优先 IPv6,先去拨它们——直接进黑洞
+  (`socket is not connected`)。
+
+- **冷启动时第 3 步的竞态输了。** 每隔几秒删 `::/0`,只有当 `tailscaled` 恰好在路由
+  缺席的窗口里拨号时才有用。交互式 `up` 往往能赢一次这个竞态;而一个不断重试、面对
+  按时重装路由的 VPN 的自启守护进程,可能**每次都输**,一直卡在 `NoState`。
+
+确定性的修法是给控制面 IPv6 网段加一条 **reject 路由**。和 PF 丢包(见"PF 此路不通")
+不同,reject 路由改变的是**路由查找结果**:`connect()` 到那些 IPv6 地址会*立即、同步*地
+以 `EHOSTUNREACH` 失败,拨号器当即回落 IPv4,而不是先认定 IPv6、之后才在 `write` 上失败。
+
+```bash
+# 自己解析当前控制面 IPv6 网段(会随时间变化):
+dig +short controlplane.tailscale.com AAAA      # 例如都在 2606:b740:49::/48 下
+
+# 给这个 /48 装一条 reject 路由(路由到 loopback,带 REJECT 标志):
+sudo route -n add -inet6 2606:b740:49::/48 ::1 -reject
+
+# 验证 —— 应报告 lo0 和 REJECT 标志,而不是 utunN:
+route -n get -inet6 2606:b740:49::1
+#   interface: lo0
+#       flags: <UP,GATEWAY,REJECT,DONE,STATIC,PRCLONING>
+```
+
+把它烤进同一个抑制器循环,让它扛得住 `LinkChange` 事件和 VPN 的重装(都可能把它冲掉):
+
+```bash
+#!/bin/bash
+CTRL6="2606:b740:49::/48"     # Tailscale 基础设施变化后需复核
+while true; do
+  iface=$(/sbin/route -n get -inet6 default 2>/dev/null | awk '/interface:/{print $2}')
+  case "$iface" in
+    utun*) /sbin/route -n delete -inet6 default >/dev/null 2>&1 ;;
+  esac
+  # 保持控制面 IPv6 网段被 reject
+  if /sbin/route -n get -inet6 2606:b740:49::1 2>/dev/null | grep -qi "interface: utun"; then
+    /sbin/route -n add -inet6 "$CTRL6" ::1 -reject >/dev/null 2>&1
+  fi
+  sleep 2
+done
+```
+
+> 2026-06 在 Cisco Secure Client 下实测:只用第 1+3 步时,自启的 userspace
+> `tailscaled` 在 `...->[2606:b740:49::103]:443: write: socket is not connected`
+> 上无限循环、永远到不了 `Success`。加上 `/48` reject 路由后,它第一次尝试就回落
+> IPv4 并立即连上。
 
 ### 使用
 
